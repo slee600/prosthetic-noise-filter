@@ -7,14 +7,15 @@
 //  Because they all see exactly the same samples, any difference between
 //  them comes from the filter, not from how you happened to flex.
 //
-//  One filter (DRIVE, below) moves the servo. All six are streamed over
-//  USB for the "EMG Prosthetic Filter Viewer" web page, which plots them,
-//  runs the can grip test, and scores every filter.
+//  All six are streamed over USB to the "EMG Prosthetic Filter Viewer"
+//  web page, which plots them and drives a hand-drawn prosthetic hand.
+//  One filter (DRIVE, below) controls the hand (and the servo, if enabled);
+//  the page also runs the can grip test and scores every filter.
 //
 //  Extra prosthetic-style features:
 //    - Electrode fault detection: if an electrode lifts off, the signal
-//      flat-lines, or a huge spike hits (motion artifact), the servo
-//      FREEZES where it is instead of twitching or clenching.
+//      flat-lines, or a huge spike hits (motion artifact), the hand (and
+//      servo) FREEZE where they are instead of twitching or clenching.
 //    - Servo deadband: the servo only moves when the target changes by
 //      more than a few degrees, so small noise doesn't wear it out.
 //    - Timing: measures how many microseconds each filter costs per sample.
@@ -30,11 +31,13 @@
 const int SENSOR_PIN = A3;   // analog pin the EMG signal comes in on (ADC1, safe with Wi-Fi)
 const int SERVO_PIN  = D5;   // pin that sends position commands to the servo
 
-// ===== Which filter moves the servo =====
+// ===== Which filter controls the hand (and servo) =====
 // 0 = EMA, 1 = Kalman, 2 = Adaptive Kalman, 3 = Moving RMS, 4 = Butterworth, 5 = Bayesian
 const int DRIVE = 2;
 
-const bool ENABLE_SERVO = true;   // false = servo stays still (everything else still runs)
+// The on-screen hand in the viewer is the actuator for the demo, so the
+// physical servo is switched off. Set to true to drive a servo on D5 as well.
+const bool ENABLE_SERVO = false;
 
 // ===== Servo response tuning =====
 const float START_PCT   = 0.15;  // servo starts moving at 15% of the way from rest to flex
@@ -46,12 +49,14 @@ const int   DEADBAND_DEG = 3;    // ignore target changes smaller than this (les
 const unsigned long PRINT_EVERY_MS = 10;   // one CSV line every 10 ms (100 lines/s)
 
 // ===== Electrode fault detection =====
+const bool ENABLE_FAULT_DETECT = true;   // false = never flag faults (hand always follows the signal)
 const int   SAT_LOW        = 30;     // ADC readings this close to 0...
 const int   SAT_HIGH       = 4065;   // ...or to 4095 mean the signal is clipping
 const int   SAT_SAMPLES    = 20;     // clipping for this many samples in a row (20 ms) = fault
 const int   FLAT_WINDOW    = 100;    // look at the last 100 samples (100 ms)...
 const int   FLAT_RANGE     = 3;      // ...if they barely move (max - min below this), the electrode is probably off
-const float SPIKE_X_FLEX   = 3.0;    // a single reading over 3x your calibrated flex = motion artifact
+const float SPIKE_X_FLEX   = 5.0;    // the ~20 ms average going over 5x your calibrated flex = motion artifact
+                                     // (single samples aren't used: normal EMG samples often jump to 3-4x the average)
 const unsigned long FAULT_HOLD_MS = 300;   // stay frozen until the signal has been normal this long
 
 Servo servo;
@@ -237,6 +242,7 @@ int satCount = 0;                       // how many clipped samples in a row
 int flatBuf[FLAT_WINDOW]; int flatPos = 0; bool flatFull = false;
 unsigned long lastBadMs = 0;            // when we last saw something wrong
 bool fault = false;
+float spikeAvg = 0;                     // fast (~20 ms) average of the signal, for the spike check
 
 // Call once per sample. Returns true while the signal can't be trusted.
 bool checkFault(int raw, float rect) {
@@ -254,8 +260,12 @@ bool checkFault(int raw, float rect) {
     if (hi - lo < FLAT_RANGE) bad = true;
   }
 
-  // 3. a huge spike, far above anything you produced during calibration
-  if (rect > SPIKE_X_FLEX * flexLevel) bad = true;
+  // 3. a huge jump, far above anything you produced during calibration.
+  //    Uses a ~20 ms average, so normal spiky EMG during a firm grip can't trip it.
+  spikeAvg += 0.05f * (rect - spikeAvg);
+  if (spikeAvg > SPIKE_X_FLEX * flexLevel) bad = true;
+
+  if (!ENABLE_FAULT_DETECT) bad = false;
 
   unsigned long now = millis();
   if (bad) lastBadMs = now;
@@ -295,11 +305,19 @@ void pumpSerial() {
 
 // Pauses until you type something (Serial Monitor or the viewer's Send box),
 // then counts down 3 seconds so you have time to get into position.
+// The prompt repeats every 3 seconds, so if the viewer connects late it
+// still sees what the board is waiting for.
 void waitForUser(const char* prompt) {
   while (Serial.available()) Serial.read();
-  Serial.println(prompt);
-  Serial.println("# Type any letter and press Enter when ready...");
-  while (!Serial.available()) { delay(10); }
+  unsigned long lastPrompt = 0;
+  while (!Serial.available()) {
+    if (lastPrompt == 0 || millis() - lastPrompt >= 3000) {
+      lastPrompt = millis();
+      Serial.println(prompt);
+      Serial.println("# Type any letter and press Enter (or click Send) when ready...");
+    }
+    delay(10);
+  }
   while (Serial.available()) Serial.read();
   for (int i = 3; i > 0; i--) { Serial.printf("# %d...\n", i); delay(1000); }
 }
@@ -344,7 +362,9 @@ void setup() {
 
   if (ENABLE_SERVO) {
     servo.setPeriodHertz(50);
-    servo.attach(SERVO_PIN, 500, 2400);
+    // 600-2300 us instead of 500-2400 keeps the servo just inside its physical
+    // end stops, so it doesn't push against them (that buzzes and drains batteries).
+    servo.attach(SERVO_PIN, 600, 2300);
     servo.write(0);
   }
 
@@ -429,6 +449,16 @@ void loop() {
       fault ? 1 : 0, DRIVE);
     rectSum = 0; rectN = 0;
     if (len > 0 && len < (int)sizeof(line)) enqueue(line, len);
+  }
+
+  // ---- every 5 s, repeat the calibration values ----
+  // so the viewer still gets them if it connected after calibration finished
+  static unsigned long lastCalibMsg = 0;
+  if (millis() - lastCalibMsg >= 5000) {
+    lastCalibMsg = millis();
+    char msg[96];
+    int len = snprintf(msg, sizeof(msg), "# Rest level: %.1f   Flex level: %.1f\n", restLevel, flexLevel);
+    if (len > 0 && len < (int)sizeof(msg)) enqueue(msg, len);
   }
 
   pumpSerial();
